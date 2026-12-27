@@ -48,9 +48,41 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run_tests.ps1
 
 This prints the pipeline stages, the strategy used, statistics and the first N questions with options, answers, answer evidence and validation issues.
 
+### Configuration (environment variables)
+
+No environment variable is required. The app needs no API key, database password or other secret. Every setting below is optional and has a built-in default. The app reads these from the process environment only. It does **not** load a `.env` file. Set them in your shell, your Docker run command or your hosting dashboard.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXAMFORGE_DATA` | `<repo>/data` (`/data` in Docker) | Folder for uploads, extracted assets, exams, generated papers and attempts |
+| `EXAMFORGE_WORKERS` | `2` (`1` in Docker) | Documents processed at the same time |
+| `EXAMFORGE_MAX_UPLOAD_MB` | `25` | Maximum size of one uploaded file |
+| `EXAMFORGE_MAX_QUEUED` | `20` | Maximum jobs waiting in the queue |
+| `EXAMFORGE_MAX_PROCESS_SECONDS` | `300` | Time limit for processing one document |
+| `EXAMFORGE_MAX_PDF_PAGES` | `80` (`60` in Docker) | Longest PDF accepted |
+| `EXAMFORGE_MAX_OCR_PAGES` | `25` (`5` in Docker) | Most scanned pages OCR'd per document |
+| `EXAMFORGE_OCR_DPI` | `200` | Render resolution for OCR |
+| `EXAMFORGE_OCR_DET_SIDE` | `1280` | Size cap for OCR text detection, to save memory |
+| `EXAMFORGE_OCR_THREADS` | `0` (library default) | OCR thread count |
+| `EXAMFORGE_MEMORY_LIMIT_MB` | the container's cgroup limit | Memory limit used by the memory guard |
+| `EXAMFORGE_MEMORY_HEADROOM` | `0.80` | Share of the memory limit allowed before heavy steps are refused |
+| `EXAM_VALIDATION_PDFS` | `logs/validation/pdfs` | Tests only: folder with the real validation papers, which are not committed. Their tests skip when the papers are absent. |
+
+Example (PowerShell, for this shell session only):
+
+```powershell
+$env:EXAMFORGE_DATA = 'D:\exam-data'
+```
+
+### Data storage
+
+The app has **no database**, so there is nothing to set up or migrate. Everything is stored as files under `EXAMFORGE_DATA`. Uploads, extracted assets, editable drafts, generated papers and attempts each go in their own sub-folder, which is created automatically on first run. The upload job queue is held in memory, so run a single server process. To back up or move the data, copy the data folder while the server is stopped.
+
 ### Deploy on Render
 
 The repository includes a `Dockerfile` and a Render Blueprint (`render.yaml`).
+
+No deployment is configured for this repository yet. These are the steps to set one up:
 
 1. In the Render dashboard choose **New → Blueprint** and connect this GitHub repository.
 2. Render builds the Docker image and starts one web service. Health check: `/api/health`.
@@ -108,9 +140,26 @@ backend/app/
     assets.py        image extraction with Pillow re-encoding; remote images never fetched
 fixtures/            make_fixtures.py → fixtures/generated/ (all GENERATED test documents)
 tests/               pytest end-to-end tests
-scripts/             run.ps1, run_tests.ps1, check_fixtures.ps1
-data/                runtime storage (created automatically)
+scripts/             run.ps1, run_tests.ps1, check_fixtures.ps1; validation/ helpers for real-paper checks
+docs/                issue register, behaviour-monitoring plan, real-document validation, screenshots
+logs/                committed test and fixture reports (everything else in logs/ is ignored)
+data/                runtime storage (created automatically, not committed)
 ```
+
+## Project documentation
+
+| Document | Contents |
+|---|---|
+| `docs/ISSUE_REGISTER.md` | Known ingestion issues, their status and their tests |
+| `docs/BEHAVIOUR_MONITORING_IMPLEMENTATION_PLAN.md` | Proposed plan for the monitoring module. **Not implemented yet; awaiting approval.** |
+| `docs/FINAL_REAL_DOCUMENT_VALIDATION.md` | End-to-end results on three real examination papers |
+| `TEST_REPORT.md`, `AUDIT_REPORT.md`, `MOBILE_REPORT.md` | Earlier test, extraction-audit and mobile-UI reports |
+
+## Handover status
+
+- Implemented: document ingestion (HTML, PDF, Word, Markdown), the review and editing workflow, examination generation, the student exam screen and server-side grading.
+- Not implemented: authentication and user accounts, the behaviour-monitoring and lockdown module, subscriptions, payments and study-material sales. These are described in the planning documents and sales material, but they are not in this code.
+- Deployment: the Dockerfile and `render.yaml` are included, but no hosting is connected to this repository.
 
 **One model, one renderer.** Every importer produces the same `ImportResult` → `Exam` (see `schema.py`). The editor, the validator, the generator and the student exam only ever see that model. There is one rendering system for all formats.
 
@@ -160,7 +209,7 @@ It was verified on generated look-alike fixtures, including a 737 KB, 1,500-ques
 
 ## Limitations (summary; details in TEST_REPORT.md)
 
-- Tested only on generated fixtures. That is not proof of compatibility with arbitrary real papers.
+- Tested on generated fixtures and on three real papers (see `docs/FINAL_REAL_DOCUMENT_VALIDATION.md`). That is not proof of compatibility with arbitrary real papers.
 - Complex PDF layouts (multi-column with figures between columns, scanned handwriting, rotated pages) may need manual correction. OCR does not reconstruct sub/superscripts.
 - Word equations (OMML) are linearised to text with sub/superscripts, not full MathML.
 - Matching questions and multiple-select questions are graded strictly; partial credit applies only to matching questions answered pair by pair.

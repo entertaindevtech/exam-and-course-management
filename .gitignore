@@ -1,5 +1,29 @@
+# local environments and dependencies
 .venv/
+venv/
+node_modules/
 __pycache__/
+*.pyc
+# secrets and credentials: never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+credentials*.json
+secrets*.json
+# build outputs and editor/OS files
+dist/
+build/
+*.egg-info/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+# runtime data and logs
 .pytest_cache/
 data/
 logs/*
