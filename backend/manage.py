@@ -139,6 +139,8 @@ def cmd_import_legacy(a) -> None:
     for k, (n, have, bad) in counts.items():
         print(f"{k}: {verb} {n}, already in the database {have}, not importable {bad}")
     print("The JSON files were not modified or deleted.")
+    if counts["papers"][0]:
+        print("Imported papers are NOT published: students see a paper only after the teacher publishes it.")
 
 
 def cmd_sync_files(a) -> None:

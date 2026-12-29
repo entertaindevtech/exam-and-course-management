@@ -78,10 +78,11 @@ Authorization is enforced by FastAPI dependencies (`require_user`, `require_admi
 | `GET /api/health` | public | public (hosting health check) |
 | `POST /api/upload`, `GET /api/jobs/{id}` | public | administrator/teacher |
 | `GET/PUT/DELETE /api/exams/{id}`, `GET /api/exams`, `GET /api/exams/{id}/summary`, `POST /api/exams/{id}/generate` | public | administrator/teacher |
-| `GET /api/papers/{id}` (student view, no answer key) | public | any signed-in user |
-| `POST /api/papers/{id}/submit` | public | any signed-in user; the attempt is recorded for the *session's* user (a `student_id` in the body is ignored) |
-| `GET /api/assets/{exam}/{name}` | public | administrator/teacher: all; student: only an `img_…` image that appears in a generated paper. Page previews (`page_N.png`) are administrator-only because they can show the answer key |
-| `GET /api/papers` (new) | — | signed-in users: published papers (latest per draft) without questions or keys |
+| `GET /api/papers/{id}` (student view, no answer key) | public | administrator/teacher: any paper (preview). Student: **published papers only**; an unpublished or unknown id gives the same 404 |
+| `POST /api/papers/{id}/submit` | public | administrator/teacher: any paper (preview). Student: **published papers only** (otherwise 404, nothing recorded). The attempt is recorded for the *session's* user (a `student_id` in the body is ignored) |
+| `GET /api/assets/{exam}/{name}` | public | administrator/teacher: all; student: only an `img_…` image that appears in a **published** paper. Page previews (`page_N.png`) are administrator-only because they can show the answer key |
+| `GET /api/papers` (new) | — | student: published papers only, without questions or keys. Administrator/teacher: every generated paper with `published` / `published_at` |
+| `POST /api/papers/{id}/publish`, `/unpublish` (new) | — | administrator/teacher only (CSRF-protected) |
 | `GET /api/attempts` (new) | — | a student sees only their own attempts; the administrator/teacher sees all |
 | `GET /api/attempts/{id}` (new) | — | owner or administrator/teacher; for anyone else **404**, so attempt ids cannot be probed |
 
@@ -94,7 +95,21 @@ Students therefore cannot:
 
 Attempts have no update or delete endpoint at all. Every request is checked by the automated tests in `tests/test_phase1_platform.py`.
 
-*Interim publication policy:* until course access policies exist (a later phase), every signed-in student can see the latest generated paper of each draft. A student never receives answer keys.
+### Publication of examinations (Phase 1 follow-up)
+
+The first Phase 1 commit let every signed-in student see the latest generated paper of each draft, and open, submit or fetch the images of *any* generated paper whose id they knew. That was wrong, because generating a paper is the teacher's preview step (`Exam.status = "generated"` only means "a paper exists"), not a decision to release it.
+
+Publication is now an explicit, server-enforced state of a generated paper (`papers.published_at`, `papers.published_by`; migration `0002`):
+
+- **Generating never publishes.** A new paper is visible only to the administrator/teacher until it is published with `POST /api/papers/{id}/publish` (the *Publish to students* button in the preview, or *Publish* on the *Publish papers & see attempts* page).
+- **One published paper per draft.** Publishing a paper withdraws any other published paper of the same draft in the same transaction, so regenerating never silently changes what students see.
+- **Withdrawal:** `POST /api/papers/{id}/unpublish` hides the paper again. Deleting a draft also withdraws its papers.
+- **Students** can list, open, submit and see the images of published papers only. For an unpublished paper every student endpoint answers exactly like a non-existent id (404 "Paper not found"), so ids cannot be probed. Student requests never include the answer key, which lives in its own column; there is no student-facing endpoint that returns it.
+- **Existing attempts** stay readable by their owner (and the administrator/teacher) after a paper is withdrawn; nobody else can read them (404).
+- **The administrator/teacher** can still preview, submit and inspect unpublished papers and edit drafts.
+- **Existing data:** papers created before this change, and papers brought in with `import-legacy`, are **not** published. The teacher publishes the ones that should be available.
+
+A student never receives answer keys.
 
 ## 5. Database (`backend/app/db.py`, `backend/app/models.py`, `backend/migrations/`)
 
@@ -103,14 +118,15 @@ Attempts have no update or delete endpoint at all. Every request is checked by t
 - **Connection:** `EXAMFORGE_DATABASE_URL`, or `DATABASE_URL` (which platforms set; `postgres://` is accepted).
   - Without either, the app uses SQLite at `EXAMFORGE_DATA/examforge.db`, with foreign keys, WAL and a busy timeout enabled. This suits development and tests.
   - **Production should use PostgreSQL**, driver `psycopg[binary]`, which is in `requirements.txt`.
-- **Migrations:** Alembic, revision `0001_core_platform_foundation`. They are applied automatically at start-up, or manually with `python backend/manage.py migrate`.
+- **Migrations:** Alembic revisions `0001_core_platform_foundation` and `0002_paper_publication`. They are applied automatically at start-up, or manually with `python backend/manage.py migrate`.
+  - `0002` adds nullable columns with plain `ADD COLUMN` (no table rebuild), so it upgrades a database that already holds papers and attempts. It is tested on SQLite with foreign keys on, including the downgrade.
 
 | Table | Contents | Constraints / indexes |
 |---|---|---|
 | `users` | id (UUID), email (unique, lower-case), display name, Argon2id hash, role, active flag, timestamps | `ck_users_role`, `uq_users_email`, `uq_users_single_admin` (partial unique), `ix_users_role` |
 | `auth_sessions` | SHA-256 of token, user, CSRF token, created/last seen/expires/revoked, IP, user agent | FK → users (cascade), `ix_auth_sessions_user`, `ix_auth_sessions_expires` |
 | `exams` | the editable draft as the existing `Exam` JSON document, plus list columns (title, subject, status, question count, source) | FK created_by → users (set null), `ix_exams_updated` |
-| `papers` | generated student paper JSON and its answer key, held in a **separate column** that is never sent to students | FK exam → exams (set null), `ix_papers_exam` |
+| `papers` | generated student paper JSON and its answer key, held in a **separate column** that is never sent to students; `published_at` (NULL = not published) and `published_by` (id of the publishing user, audit only) | FK exam → exams (set null), `ix_papers_exam`, `ix_papers_published_at` |
 | `attempts` | student, paper, state (`in_progress`/`submitted`/`abandoned`), started/deadline/submitted times, client times, score, full result | FK paper (restrict), FK student (cascade), `ck_attempts_state`, `ix_attempts_student_paper`, `ix_attempts_paper` |
 | `import_jobs` | status and progress of each upload | `ix_import_jobs_created` |
 | `stored_files` | register of uploaded files: storage key, original name, size, SHA-256, uploader, job | `uq_stored_files_key`, `ck_stored_files_kind` |
@@ -129,6 +145,7 @@ Nothing is discarded:
    - unreadable files are reported by name, never silently dropped;
    - the source files are not modified or deleted.
 4. Legacy attempts had no accounts, so they are imported without a student. Only the administrator/teacher can see them.
+   - Imported papers are not published.
 5. Old `jobs/*.json` files are transient progress records and are not imported.
 
 ## 6. File storage (`backend/app/filestore.py`)
@@ -172,14 +189,17 @@ No secret has a default and none is committed.
 
 - Sign-in and student-registration screens.
 - A *Sign out* control and the signed-in name in the top bar.
-- **Administrator/teacher:** the existing six-step workflow, plus *Published examinations & attempts*, which lists every student's submissions.
-- **Student:** a minimal home screen listing available examinations and their own results. The exam screen shows the student's name instead of "Preview mode", and its results lead back to that home screen.
+- **Administrator/teacher:** the existing six-step workflow, plus *Publish papers & see attempts*:
+  - every generated paper with a *Published* / *Not published* badge and *Publish* / *Withdraw* buttons;
+  - every student's submissions.
+  - The exam preview's top bar also has a *Publish to students* / *Published · withdraw* toggle.
+- **Student:** a minimal home screen listing published examinations and their own results. The exam screen shows the student's name instead of "Preview mode", and its results lead back to that home screen.
 - An expired session returns the user to the sign-in screen.
 - Signing out clears the tab's session storage.
 
 ## 9. Tests
 
-`tests/test_phase1_platform.py` has 25 tests:
+`tests/test_phase1_platform.py` has 33 tests:
 
 - **Accounts and passwords:**
   - Argon2id hashing; no hash or password in any response;
@@ -204,6 +224,17 @@ No secret has a default and none is committed.
   - attempts immutable;
   - image and page-preview rules;
   - injection-style input treated as data.
+- **Publication** (follow-up):
+  - drafts and unpublished papers absent from student listings;
+  - unpublished papers give 404 to students on open, submit and image requests, identical to an unknown id, and nothing is recorded;
+  - students cannot publish;
+  - published papers are available; withdrawal hides them again, while the owner (only) keeps the attempt;
+  - no answer key in the student paper;
+  - the teacher can preview and submit unpublished papers;
+  - a newer published version replaces the older one, and regenerating alone changes nothing;
+  - deleting a draft withdraws its papers;
+  - upgrading a database with existing papers and attempts leaves them unpublished, and the downgrade works.
+  - The Phase 1 tests that let a student take a paper now publish it first through the API, which is the new rule; their assertions are unchanged.
 - **Storage and persistence:**
   - the local store, including unsafe keys;
   - the S3 adapter, against a stub;
@@ -212,4 +243,4 @@ No secret has a default and none is committed.
   - `manage.py create-admin`;
   - the legacy JSON import: dry run, import, idempotence, broken file reported, source files untouched.
 
-The existing regression suite (101 tests) runs unchanged.
+The existing regression suite (101 tests) runs unchanged. The full suite has 134 tests.

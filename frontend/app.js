@@ -303,15 +303,29 @@ function viewRegister() {
 async function viewStudentHome() {
   renderStepper(null);
   document.querySelector(".exam-shell")?.remove();
-  const avail = h("div", { class: "panel" }, h("h3", null, "Available examinations"), h("p", { class: "muted small" }, "Loading…"));
+  const avail = h("div", { class: "panel" }, h("h3", null, isAdmin() ? "Generated papers" : "Available examinations"), h("p", { class: "muted small" }, "Loading…"));
   const mine = h("div", { class: "panel" }, h("h3", null, isAdmin() ? "Submitted attempts (all students)" : "My results"), h("p", { class: "muted small" }, "Loading…"));
   $app.replaceChildren(h("div", { class: "page-head" }, h("div", null, h("h1", null, `Welcome, ${auth.user.display_name}`))), h("div", { class: "grid" }, avail, mine));
   const [papers, attempts] = await Promise.all([api("/api/papers"), api("/api/attempts")]);
   const titles = Object.fromEntries(papers.papers.map((p) => [p.paper_id, p.title]));
-  setKids(avail, h("h3", null, "Available examinations"), !papers.papers.length ? h("p", { class: "muted small" }, "No examinations have been published yet.")
+  // the teacher sees every generated paper with its publication state; students only receive published ones
+  const pubToggle = (p) => {
+    const b = h("button", { class: "btn sm" + (p.published ? "" : " primary"), onclick: async () => {
+      b.disabled = true;
+      try { await api(`/api/papers/${p.paper_id}/${p.published ? "unpublish" : "publish"}`, { method: "POST" }); viewStudentHome(); }
+      catch (x) { toast(x.message, true); b.disabled = false; }
+    } }, p.published ? "Withdraw" : "Publish");
+    return b;
+  };
+  setKids(avail, h("h3", null, isAdmin() ? "Generated papers" : "Available examinations"),
+    isAdmin() ? h("p", { class: "muted small" }, "A generated paper is a preview until you publish it. Students only see published papers; publishing a newer paper of the same examination replaces the earlier one.") : null,
+    !papers.papers.length ? h("p", { class: "muted small" }, isAdmin() ? "No papers have been generated yet." : "No examinations have been published yet.")
     : h("div", { class: "paper-list" }, papers.papers.map((p) => h("div", { class: "paper-item" },
-      h("div", { class: "grow" }, h("b", null, p.title), h("div", { class: "small muted" }, [p.subject, `${p.questions} questions`, `${p.total_marks} marks`, p.duration_minutes ? `${p.duration_minutes} min` : null].filter(Boolean).join(" · "))),
-      h("a", { class: "btn primary sm", href: `#/paper/${p.paper_id}` }, "Open")))));
+      h("div", { class: "grow" }, h("b", null, p.title), " ", isAdmin() ? h("span", { class: "badge " + (p.published ? "b-ok" : "b-info") }, p.published ? "Published" : "Not published") : null,
+        h("div", { class: "small muted" }, [p.subject, `${p.questions} questions`, `${p.total_marks} marks`, p.duration_minutes ? `${p.duration_minutes} min` : null,
+          isAdmin() ? `generated ${new Date(p.generated_at).toLocaleString()}` : null].filter(Boolean).join(" · "))),
+      isAdmin() ? pubToggle(p) : null,
+      h("a", { class: "btn sm" + (isAdmin() ? "" : " primary"), href: `#/paper/${p.paper_id}` }, isAdmin() ? "Preview" : "Open")))));
   setKids(mine, h("h3", null, isAdmin() ? "Submitted attempts (all students)" : "My results"), !attempts.attempts.length ? h("p", { class: "muted small" }, "No submitted examinations yet.")
     : h("table", { class: "recent-table" }, h("thead", null, h("tr", null, ["Examination", "Submitted", "Score", "Awaiting teacher"].map((t) => h("th", null, t)))),
       h("tbody", null, attempts.attempts.map((a) => h("tr", null,
@@ -397,7 +411,7 @@ async function viewUpload() {
   $app.replaceChildren(
     h("div", { class: "page-head" }, h("div", null, h("h1", null, "Turn existing papers into interactive examinations"),
       h("div", { class: "flow" }, ...["Upload", "Understand", "Extract", "Structure", "Review", "Generate exam"].flatMap((s, i) => (i ? ["→", h("b", null, s)] : [h("b", null, s)])))),
-      h("span", { class: "spacer" }), h("a", { class: "btn sm", href: "#/student" }, "Published examinations & attempts")),
+      h("span", { class: "spacer" }), h("a", { class: "btn sm", href: "#/student" }, "Publish papers & see attempts")),
     h("div", { class: "hero" },
       h("div", { class: "panel" }, dz, input, list, h("div", { class: "row upload-go", style: { marginTop: "14px" } }, h("span", { class: "spacer" }), go)),
       h("div", { class: "grid" },
@@ -1246,11 +1260,26 @@ async function viewPaper(paperId) {
     document.body.append(sh);
     return sh;
   }
+  // a generated paper is a preview until the teacher publishes it; only published papers reach students
+  function publishButton() {
+    const b = h("button", { class: "btn sm exam-publish" + (paper.published ? "" : " primary"),
+      title: paper.published ? "Students can see and take this examination" : "Students cannot see this examination until it is published",
+      onclick: async () => {
+        b.disabled = true;
+        try {
+          await api(`/api/papers/${paperId}/${paper.published ? "unpublish" : "publish"}`, { method: "POST" });
+          paper.published = !paper.published;
+          toast(paper.published ? "Published: students can now take this examination." : "Withdrawn: students can no longer open this examination.");
+          document.querySelectorAll(".exam-shell .exam-publish").forEach((x) => x.replaceWith(publishButton()));
+        } catch (e) { toast(e.message, true); b.disabled = false; }
+      } }, paper.published ? "Published · withdraw" : "Publish to students");
+    return b;
+  }
   function exitPreview() { clearInterval(timerInt); document.querySelector(".exam-shell")?.remove(); location.hash = preview ? `#/exam/${paper.exam_id}/config` : "#/student"; }
   function topBar(extra) {
     return h("div", { class: "exam-top" }, h("div", { class: "exam-title" }, h("div", { class: "t" }, paper.title),
       h("div", { class: "small muted exam-meta" }, preview ? h("span", { class: "exam-mob" }, "Preview · ") : null, [paper.subject, `${qs.length} questions`, `${paper.total_marks} marks`].filter(Boolean).join(" · "))),
-      h("span", { class: "spacer" }), extra,
+      h("span", { class: "spacer" }), extra, preview ? publishButton() : null,
       preview ? h("span", { class: "badge b-info exam-badge", title: "This is a preview; the controlled examination environment is not part of this demo." }, "Preview mode")
         : h("span", { class: "badge b-info exam-badge", title: auth.user.email }, auth.user.display_name),
       h("button", { class: "btn sm exam-exit", onclick: exitPreview }, h("span", { class: "exam-desk" }, preview ? "Exit preview" : "Exit"), h("span", { class: "exam-mob" }, "Exit")));

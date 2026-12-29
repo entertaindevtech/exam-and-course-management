@@ -90,6 +90,10 @@ class PaperRecord(Base):
     answer_key: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     created_by: Mapped[Optional[str]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    # Publication: a generated paper is a teacher preview until it is explicitly published. Students can list, open,
+    # submit and see images of published papers only. NULL = not published (the default, also for older papers).
+    published_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), index=True)
+    published_by: Mapped[Optional[str]] = mapped_column(String(36))  # audit: id of the publishing user (no FK, see 0002)
 
 
 class Attempt(Base):

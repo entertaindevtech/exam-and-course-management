@@ -171,7 +171,7 @@ data/                runtime storage (created automatically, not committed)
 ## Handover status
 
 - Implemented: document ingestion (HTML, PDF, Word, Markdown), the review and editing workflow, examination generation, the student exam screen and server-side grading.
-- Phase 1 (core platform foundation): accounts for the one administrator/teacher and for students, server-side sessions, role-based access control on every API, a migrated database, and a file-storage layer.
+- Phase 1 (core platform foundation): accounts for the one administrator/teacher and for students, server-side sessions, role-based access control on every API, explicit publication of generated papers (students see published papers only), a migrated database, and a file-storage layer.
 - Not implemented: the behaviour-monitoring and lockdown module, course and question-bank management, subscriptions, payments and study-material sales. These are described in the planning documents and sales material, but they are not in this code.
 - Deployment: the Dockerfile and `render.yaml` are included, but no hosting is connected to this repository.
 
@@ -228,4 +228,4 @@ It was verified on generated look-alike fixtures, including a 737 KB, 1,500-ques
 - Complex PDF layouts (multi-column with figures between columns, scanned handwriting, rotated pages) may need manual correction. OCR does not reconstruct sub/superscripts.
 - Word equations (OMML) are linearised to text with sub/superscripts, not full MathML.
 - Matching questions and multiple-select questions are graded strictly; partial credit applies only to matching questions answered pair by pair.
-- No authentication or multi-tenancy, and the job queue lives in memory (by design for the demo).
+- No multi-tenancy or course-level access rules yet (one administrator/teacher; a published paper is visible to every signed-in student), and the job queue lives in memory.

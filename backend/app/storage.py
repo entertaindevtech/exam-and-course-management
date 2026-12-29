@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from .schema import Exam, now_iso
 
@@ -114,11 +114,14 @@ def list_exams() -> list[dict]:
 
 
 def delete_exam(exam_id: str) -> None:
-    """Delete a draft. Papers generated from it (and the attempts on them) are kept; they just lose the link."""
-    from .models import ExamRecord
+    """Delete a draft. Papers generated from it (and the attempts on them) are kept, but they are withdrawn from
+    students and lose the link to the draft."""
+    from .models import ExamRecord, PaperRecord
 
+    eid = safe_id(exam_id)
     with _session() as s:
-        s.execute(delete(ExamRecord).where(ExamRecord.id == safe_id(exam_id)))
+        s.execute(update(PaperRecord).where(PaperRecord.exam_id == eid).values(published_at=None, published_by=None))
+        s.execute(delete(ExamRecord).where(ExamRecord.id == eid))
 
 
 # ----------------------------------------------------------------- papers --
@@ -134,7 +137,7 @@ def save_paper(paper: dict, key: dict, created_by: Optional[str] = None) -> None
 
 
 def load_paper(paper_id: str) -> Optional[dict]:
-    """``{"paper": …, "key": …}`` or None. The key must never be sent to a student."""
+    """``{"paper": …, "key": …, "published": bool}`` or None. The key must never be sent to a student."""
     from .models import PaperRecord
 
     try:
@@ -145,36 +148,70 @@ def load_paper(paper_id: str) -> Optional[dict]:
         row = s.get(PaperRecord, pid)
         if row is None:
             return None
-        return {"paper": row.paper, "key": row.answer_key}
+        return {"paper": row.paper, "key": row.answer_key, "published": row.published_at is not None}
 
 
-def list_papers(latest_per_exam: bool = True) -> list[dict]:
-    """Candidate-safe listing of generated papers (no questions, no keys)."""
+def list_papers(published_only: bool = True) -> list[dict]:
+    """Candidate-safe listing of generated papers (no questions, no keys), newest first.
+
+    ``published_only`` (the student view) returns only papers the teacher published explicitly; the
+    administrator/teacher view lists every generated paper with its publication state."""
     from .models import PaperRecord
 
+    q = (select(PaperRecord.id, PaperRecord.exam_id, PaperRecord.paper, PaperRecord.created_at, PaperRecord.published_at)
+         .order_by(PaperRecord.created_at.desc()))
+    if published_only:
+        q = q.where(PaperRecord.published_at.is_not(None))
     with _session() as s:
-        rows = s.execute(select(PaperRecord.id, PaperRecord.exam_id, PaperRecord.paper, PaperRecord.created_at)
-                         .order_by(PaperRecord.created_at.desc())).all()
-    out, seen = [], set()
+        rows = s.execute(q).all()
+    out = []
     for r in rows:
-        if latest_per_exam and r.exam_id:
-            if r.exam_id in seen:
-                continue
-            seen.add(r.exam_id)
         p = r.paper
         out.append({"paper_id": r.id, "exam_id": r.exam_id, "title": p.get("title"), "subject": p.get("subject"),
                     "duration_minutes": p.get("duration_minutes"), "total_marks": p.get("total_marks"),
-                    "questions": len(p.get("questions") or []), "generated_at": as_utc(r.created_at).isoformat(timespec="seconds")})
+                    "questions": len(p.get("questions") or []), "generated_at": as_utc(r.created_at).isoformat(timespec="seconds"),
+                    "published": r.published_at is not None,
+                    "published_at": as_utc(r.published_at).isoformat(timespec="seconds") if r.published_at else None})
     return out
 
 
+def set_paper_published(paper_id: str, published: bool, by: Optional[str] = None) -> bool:
+    """Publish or withdraw a paper; False if it does not exist.
+
+    Publishing makes this paper the one students see for its examination: any other published paper generated from
+    the same draft is withdrawn in the same transaction. Attempts already made on a withdrawn paper are kept."""
+    from .models import PaperRecord
+
+    try:
+        pid = safe_id(paper_id)
+    except KeyError:
+        return False
+    with _session() as s:
+        row = s.get(PaperRecord, pid)
+        if row is None:
+            return False
+        if not published:
+            row.published_at = None
+            row.published_by = None
+            return True
+        if row.exam_id:
+            s.execute(update(PaperRecord).where(PaperRecord.exam_id == row.exam_id, PaperRecord.id != pid,
+                                                PaperRecord.published_at.is_not(None))
+                      .values(published_at=None, published_by=None))
+        if row.published_at is None:
+            row.published_at = utcnow()
+            row.published_by = by
+        return True
+
+
 def exam_has_public_asset(exam_id: str, name: str) -> bool:
-    """True if a generated paper of this exam shows the image ``name`` to candidates."""
+    """True if a *published* paper of this exam shows the image ``name`` to candidates."""
     from .models import PaperRecord
 
     url = f"/api/assets/{safe_id(exam_id)}/{name}"
     with _session() as s:
-        for (paper,) in s.execute(select(PaperRecord.paper).where(PaperRecord.exam_id == exam_id)):
+        for (paper,) in s.execute(select(PaperRecord.paper).where(PaperRecord.exam_id == exam_id,
+                                                                  PaperRecord.published_at.is_not(None))):
             for q in paper.get("questions") or []:
                 if any(a.get("url") == url for a in q.get("assets") or []):
                     return True

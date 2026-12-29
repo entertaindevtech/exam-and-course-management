@@ -5,9 +5,11 @@ Access control (enforced here, on the server):
 * public: ``/api/health``, ``/api/auth/register|login|logout|me``, the static frontend;
 * administrator/teacher only: uploads and import jobs, examination drafts (list, read, edit, delete, summary,
   generate), page previews, the attempt list of every student;
-* any signed-in user: reading a generated paper (the student view, without its answer key), submitting it, the images
-  that paper shows, and **their own** attempts. A student asking for someone else's attempt gets 404, exactly as if
-  it did not exist.
+* administrator/teacher only, also: publishing and withdrawing generated papers. A generated paper is a preview until
+  it is published explicitly;
+* students: listing, reading (without the answer key), submitting and seeing the images of **published** papers only,
+  and **their own** attempts. An unpublished paper or someone else's attempt is reported as 404, exactly as if it
+  did not exist.
 """
 from __future__ import annotations
 
@@ -228,22 +230,47 @@ def generate(exam_id: str, request: Request = None):  # type: ignore[assignment]
 
 
 # ---------------------------------------------------- any signed-in user --
+def _paper_for(paper_id: str, p: Principal) -> dict:
+    """The stored paper if this user may use it. A generated paper is the teacher's preview until it is published:
+    to a student an unpublished paper is reported exactly like a missing one, so ids cannot be probed."""
+    stored = storage.load_paper(paper_id)
+    if not stored or (not p.is_admin and not stored["published"]):
+        raise HTTPException(404, "Paper not found")
+    return stored
+
+
 @app.get("/api/papers")
 def papers(p: Principal = Depends(require_user)):
-    """Generated examinations a signed-in user can take (latest paper of each draft; no questions or keys)."""
-    return {"papers": storage.list_papers(latest_per_exam=not p.is_admin)}
+    """Students: the papers the teacher published (no questions or keys). Administrator/teacher: every generated
+    paper with its publication state."""
+    return {"papers": storage.list_papers(published_only=not p.is_admin)}
 
 
 @app.get("/api/papers/{paper_id}")
 def paper(paper_id: str, p: Principal = Depends(require_user)):
-    stored = storage.load_paper(paper_id)
-    if not stored:
+    stored = _paper_for(paper_id, p)
+    return {**stored["paper"], "published": stored["published"]}  # the answer key is never sent
+
+
+@app.post("/api/papers/{paper_id}/publish", dependencies=ADMIN)
+def publish(paper_id: str, request: Request):
+    """Make this paper available to students (it replaces any earlier published paper of the same draft)."""
+    if not storage.set_paper_published(paper_id, True, by=_user_id(request)):
         raise HTTPException(404, "Paper not found")
-    return stored["paper"]  # the answer key is never sent to the student view
+    return {"paper_id": paper_id, "published": True}
+
+
+@app.post("/api/papers/{paper_id}/unpublish", dependencies=ADMIN)
+def unpublish(paper_id: str):
+    """Withdraw a paper from students. Attempts already submitted stay with their owners."""
+    if not storage.set_paper_published(paper_id, False):
+        raise HTTPException(404, "Paper not found")
+    return {"paper_id": paper_id, "published": False}
 
 
 @app.post("/api/papers/{paper_id}/submit")
 def submit(paper_id: str, body: dict = Body(...), p: Principal = Depends(require_user)):
+    _paper_for(paper_id, p)  # students can only submit published papers; the teacher can submit a preview
     if not isinstance(body, dict):
         raise HTTPException(400, "Invalid submission.")
     responses = body.get("responses") or {}
