@@ -26,6 +26,12 @@ Thumbs.db
 # runtime data and logs
 .pytest_cache/
 data/
+# local databases (the default SQLite database lives under data/)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 logs/*
 !logs/pytest.txt
 !logs/fixtures-report.txt

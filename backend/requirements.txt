@@ -16,5 +16,15 @@ latex2mathml>=3.77
 # (pinned: the version tested, and the one whose detector-size settings app/importers/ocr.py uses)
 rapidocr-onnxruntime==1.2.3
 pytesseract>=0.3.10
+# accounts, sessions and persistent records (Phase 1)
+sqlalchemy>=2.0,<3
+alembic>=1.13
+argon2-cffi>=23.1
+# PostgreSQL driver, used when EXAMFORGE_DATABASE_URL / DATABASE_URL points at PostgreSQL (recommended in production)
+psycopg[binary]>=3.1
+# S3-compatible file storage (EXAMFORGE_STORAGE_BACKEND=s3) needs boto3; uncomment when that storage is configured
+# boto3>=1.34
+# used only by the tests (FastAPI's TestClient)
+httpx>=0.27
 # used only to build the generated test fixtures
 reportlab>=4.0

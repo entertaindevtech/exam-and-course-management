@@ -22,12 +22,26 @@ MIN_SIDE = 12  # ignore 1px spacers / bullets
 
 
 class AssetStore:
-    def __init__(self, root: Path, exam_id: str):
-        self.dir = root / exam_id
+    """Images of one examination.
+
+    With ``root`` (diagnostic scripts) files are written to ``root/<exam_id>/``. Without it they go to the
+    platform's configured persistent file store (``app.filestore``) under ``assets/<exam_id>/``."""
+
+    def __init__(self, root: Optional[Path], exam_id: str):
+        self.dir = Path(root) / exam_id if root is not None else None
         self.exam_id = exam_id
         self.count = 0
         self.skipped = 0
         self.external = 0
+
+    def _write(self, name: str, data: bytes) -> None:
+        if self.dir is not None:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            (self.dir / name).write_bytes(data)
+            return
+        from ..filestore import get_store
+
+        get_store().put(f"assets/{self.exam_id}/{name}", data, "image/png")
 
     def save_image_bytes(self, data: bytes, page: Optional[int] = None, caption: str = "") -> Optional[Asset]:
         try:
@@ -47,16 +61,14 @@ class AssetStore:
         except Exception:
             self.skipped += 1
             return None
-        self.dir.mkdir(parents=True, exist_ok=True)
         aid = new_id("img")
-        (self.dir / f"{aid}.png").write_bytes(buf.getvalue())
+        self._write(f"{aid}.png", buf.getvalue())
         self.count += 1
         return Asset(id=aid, kind="image", url=f"/api/assets/{self.exam_id}/{aid}.png", caption=caption[:200], page=page, width=w, height=h)
 
     def save_page_png(self, page_no: int, png: bytes) -> str:
         """Store a rendered preview of a source page (produced by PyMuPDF, not taken from the upload)."""
-        self.dir.mkdir(parents=True, exist_ok=True)
-        (self.dir / f"page_{int(page_no)}.png").write_bytes(png)
+        self._write(f"page_{int(page_no)}.png", png)
         return f"/api/assets/{self.exam_id}/page_{int(page_no)}.png"
 
     _data_uri = re.compile(r"^data:image/(png|jpe?g|gif|webp|bmp);base64,(.+)$", re.I | re.S)

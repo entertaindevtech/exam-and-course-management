@@ -62,10 +62,15 @@ function toast(msg, err = false) {
 
 // gateway errors come from the hosting proxy (server restarting / unreachable), not from the app
 const UNAVAILABLE = new Set([0, 502, 503, 504]);
+// the signed-in account and its CSRF token (from /api/auth/me or login); the session itself is an HttpOnly cookie
+const auth = { user: null, csrf: null };
+const isAdmin = () => auth.user && auth.user.role === "PLATFORM_ADMIN_TEACHER";
 async function api(path, opts = {}) {
   let r;
+  const headers = opts.body && !(opts.body instanceof FormData) ? { "Content-Type": "application/json" } : {};
+  if (opts.method && opts.method !== "GET" && auth.csrf) headers["X-CSRF-Token"] = auth.csrf;
   try {
-    r = await fetch(path, { headers: opts.body && !(opts.body instanceof FormData) ? { "Content-Type": "application/json" } : {}, ...opts });
+    r = await fetch(path, { ...opts, headers, credentials: "same-origin" });
   } catch {
     const e = new Error("The server could not be reached. Check the connection and try again.");
     e.status = 0;
@@ -79,6 +84,11 @@ async function api(path, opts = {}) {
       : `Request failed (${r.status} ${r.statusText}).`);
     const e = new Error(msg);
     e.status = r.status;
+    // the session ended (expired, signed out elsewhere, password changed): go to the sign-in screen
+    if (r.status === 401 && !path.startsWith("/api/auth/")) {
+      auth.user = null; auth.csrf = null; state.dirty = false;
+      if (!/^#\/(login|register)/.test(location.hash)) { sessionStorage.setItem("afterLogin", location.hash); location.hash = "#/login"; }
+    }
     throw e;
   }
   return data;
@@ -158,6 +168,7 @@ const state = { exam: null, dirty: false, lastExamId: sessionStorage.getItem("la
 function renderStepper(active) {
   const nav = document.getElementById("stepper");
   nav.replaceChildren();
+  if (!isAdmin()) return;  // the six-step workflow belongs to the administrator/teacher
   const idx = STEPS.findIndex((s) => s[0] === active);
   const id = state.lastExamId;
   for (const [i, [key, label]] of STEPS.entries()) {
@@ -179,7 +190,33 @@ const WIDE_EDITOR = window.matchMedia("(min-width: 1001px)");
 WIDE_EDITOR.addEventListener("change", (e) => { if (e.matches) document.querySelectorAll("details.side-more").forEach((d) => (d.open = true)); });
 
 window.addEventListener("beforeunload", (e) => { if (state.dirty) { e.preventDefault(); e.returnValue = ""; } });
-document.getElementById("brand").addEventListener("click", () => (location.hash = "#/"));
+document.getElementById("brand").addEventListener("click", () => (location.hash = isAdmin() || !auth.user ? "#/" : "#/student"));
+
+function renderUserbox() {
+  const box = document.getElementById("userbox");
+  if (!auth.user) return box.replaceChildren();
+  setKids(box, h("span", { class: "who", title: auth.user.email }, auth.user.display_name, " · ", isAdmin() ? "Administrator / teacher" : "Student"),
+    h("button", { class: "btn sm", onclick: signOut }, "Sign out"));
+}
+
+async function signOut() {
+  if (state.dirty && !confirm("You have unsaved edits. Sign out without saving?")) return;
+  state.dirty = false;
+  try { await api("/api/auth/logout", { method: "POST" }); } catch { /* the cookie is cleared either way */ }
+  auth.user = null; auth.csrf = null;
+  for (const k of Object.keys(sessionStorage)) sessionStorage.removeItem(k);  // nothing of this account stays in the tab
+  renderUserbox();
+  location.hash = "#/login";
+  route();
+}
+
+async function loadSession() {
+  try {
+    const me = await api("/api/auth/me");
+    auth.user = me.user; auth.csrf = me.csrf_token;
+  } catch { auth.user = null; auth.csrf = null; }
+  renderUserbox();
+}
 
 async function route() {
   const hsh = location.hash.replace(/^#\/?/, "");
@@ -192,6 +229,17 @@ async function route() {
   // leaving the student exam by any route (e.g. the phone's Back button) must not leave its full-screen overlay behind
   if (parts[0] !== "paper") document.querySelectorAll(".exam-shell, .modal-bg").forEach((e) => e.remove());
   try {
+    if (!auth.user) {
+      renderStepper(null);
+      return parts[0] === "register" ? viewRegister() : viewLogin();
+    }
+    if (parts[0] === "login" || parts[0] === "register") { location.hash = isAdmin() ? "#/" : "#/student"; return; }
+    if (!isAdmin()) {
+      // the server refuses every administrator/teacher endpoint to students; the screens are not offered either
+      if (parts[0] === "paper" && parts[1]) return viewPaper(parts[1]);
+      return viewStudentHome();
+    }
+    if (parts[0] === "student") return viewStudentHome();
     if (!parts.length) return viewUpload();
     if (parts[0] === "processing") return viewProcessing(parts[1].split(","));
     if (parts[0] === "exam") {
@@ -204,10 +252,88 @@ async function route() {
     if (parts[0] === "paper") return viewPaper(parts[1]);
     return viewUpload();
   } catch (e) {
-    $app.replaceChildren(h("div", { class: "panel" }, h("h2", null, "Something went wrong"), h("p", null, e.message), h("a", { href: "#/", class: "btn" }, "Back to upload")));
+    if (e.status === 401) return;  // api() has already sent the user to the sign-in screen
+    $app.replaceChildren(h("div", { class: "panel" }, h("h2", null, "Something went wrong"), h("p", null, e.message),
+      h("a", { href: isAdmin() ? "#/" : "#/student", class: "btn" }, isAdmin() ? "Back to upload" : "Back to my examinations")));
   }
 }
 window.addEventListener("hashchange", route);
+
+// ================================================================ ACCOUNTS ===
+function authForm(title, intro, fields, submitLabel, onSubmit, footer) {
+  const err = h("p", { class: "err-msg", role: "alert" });
+  const btn = h("button", { class: "btn primary big", type: "submit" }, submitLabel);
+  const form = h("form", { novalidate: true, onsubmit: async (e) => {
+    e.preventDefault();
+    err.textContent = "";
+    btn.disabled = true;
+    try { await onSubmit(Object.fromEntries(fields.map((f) => [f.name, f.input.value]))); }
+    catch (x) { err.textContent = x.message; }
+    finally { btn.disabled = false; }
+  } }, fields.map((f) => h("label", { class: "field" }, f.label, f.input)), err, btn);
+  document.querySelector(".exam-shell")?.remove();
+  $app.replaceChildren(h("div", { class: "panel auth-card" }, h("h1", null, title), intro ? h("p", { class: "muted" }, intro) : null, form, footer));
+  fields[0].input.focus();
+}
+const field = (name, label, type, autocomplete, extra = {}) => ({ name, label, input: h("input", { type, name, autocomplete, required: true, maxlength: 254, ...extra }) });
+
+async function signedIn(r) {
+  auth.user = r.user; auth.csrf = r.csrf_token;
+  renderUserbox();
+  const back = sessionStorage.getItem("afterLogin");
+  sessionStorage.removeItem("afterLogin");
+  location.hash = back && back !== "#/login" ? back : isAdmin() ? "#/" : "#/student";
+  route();
+}
+
+function viewLogin() {
+  authForm("Sign in", null, [field("email", "E-mail address", "email", "username"), field("password", "Password", "password", "current-password", { maxlength: 128 })],
+    "Sign in", async (v) => signedIn(await api("/api/auth/login", { method: "POST", body: JSON.stringify(v) })),
+    h("p", { class: "small muted" }, "New student? ", h("a", { href: "#/register" }, "Create an account")));
+}
+
+function viewRegister() {
+  authForm("Create a student account", "Student accounts can take the examinations published here and see their own results.",
+    [field("display_name", "Your name", "text", "name", { maxlength: 120 }), field("email", "E-mail address", "email", "email"),
+     field("password", "Password (at least 10 characters)", "password", "new-password", { maxlength: 128, minlength: 10 })],
+    "Create account", async (v) => signedIn(await api("/api/auth/register", { method: "POST", body: JSON.stringify(v) })),
+    h("p", { class: "small muted" }, "Already registered? ", h("a", { href: "#/login" }, "Sign in")));
+}
+
+async function viewStudentHome() {
+  renderStepper(null);
+  document.querySelector(".exam-shell")?.remove();
+  const avail = h("div", { class: "panel" }, h("h3", null, isAdmin() ? "Generated papers" : "Available examinations"), h("p", { class: "muted small" }, "Loading…"));
+  const mine = h("div", { class: "panel" }, h("h3", null, isAdmin() ? "Submitted attempts (all students)" : "My results"), h("p", { class: "muted small" }, "Loading…"));
+  $app.replaceChildren(h("div", { class: "page-head" }, h("div", null, h("h1", null, `Welcome, ${auth.user.display_name}`))), h("div", { class: "grid" }, avail, mine));
+  const [papers, attempts] = await Promise.all([api("/api/papers"), api("/api/attempts")]);
+  const titles = Object.fromEntries(papers.papers.map((p) => [p.paper_id, p.title]));
+  // the teacher sees every generated paper with its publication state; students only receive published ones
+  const pubToggle = (p) => {
+    const b = h("button", { class: "btn sm" + (p.published ? "" : " primary"), onclick: async () => {
+      b.disabled = true;
+      try { await api(`/api/papers/${p.paper_id}/${p.published ? "unpublish" : "publish"}`, { method: "POST" }); viewStudentHome(); }
+      catch (x) { toast(x.message, true); b.disabled = false; }
+    } }, p.published ? "Withdraw" : "Publish");
+    return b;
+  };
+  setKids(avail, h("h3", null, isAdmin() ? "Generated papers" : "Available examinations"),
+    isAdmin() ? h("p", { class: "muted small" }, "A generated paper is a preview until you publish it. Students only see published papers; publishing a newer paper of the same examination replaces the earlier one.") : null,
+    !papers.papers.length ? h("p", { class: "muted small" }, isAdmin() ? "No papers have been generated yet." : "No examinations have been published yet.")
+    : h("div", { class: "paper-list" }, papers.papers.map((p) => h("div", { class: "paper-item" },
+      h("div", { class: "grow" }, h("b", null, p.title), " ", isAdmin() ? h("span", { class: "badge " + (p.published ? "b-ok" : "b-info") }, p.published ? "Published" : "Not published") : null,
+        h("div", { class: "small muted" }, [p.subject, `${p.questions} questions`, `${p.total_marks} marks`, p.duration_minutes ? `${p.duration_minutes} min` : null,
+          isAdmin() ? `generated ${new Date(p.generated_at).toLocaleString()}` : null].filter(Boolean).join(" · "))),
+      isAdmin() ? pubToggle(p) : null,
+      h("a", { class: "btn sm" + (isAdmin() ? "" : " primary"), href: `#/paper/${p.paper_id}` }, isAdmin() ? "Preview" : "Open")))));
+  setKids(mine, h("h3", null, isAdmin() ? "Submitted attempts (all students)" : "My results"), !attempts.attempts.length ? h("p", { class: "muted small" }, "No submitted examinations yet.")
+    : h("table", { class: "recent-table" }, h("thead", null, h("tr", null, ["Examination", "Submitted", "Score", "Awaiting teacher"].map((t) => h("th", null, t)))),
+      h("tbody", null, attempts.attempts.map((a) => h("tr", null,
+        h("td", null, h("b", null, a.title || titles[a.paper_id] || a.paper_id), a.student_name !== undefined ? h("div", { class: "small muted" }, a.student_name || "earlier demo attempt (no account)") : null),
+        h("td", null, a.submitted_at ? new Date(a.submitted_at).toLocaleString() : "—"),
+        h("td", null, a.score === null || a.score === undefined ? "—" : `${a.score} / ${a.auto_max ?? "?"}`),
+        h("td", null, a.pending_max ? `${a.pending_max} marks` : "—"))))));
+}
 
 // ================================================================== UPLOAD ===
 const EXT = { html: "html", htm: "html", pdf: "pdf", docx: "docx", md: "markdown", markdown: "markdown" };
@@ -284,7 +410,8 @@ async function viewUpload() {
   const recent = h("div", { class: "panel" }, h("h3", null, "Recent imports"), h("p", { class: "muted small" }, "Loading…"));
   $app.replaceChildren(
     h("div", { class: "page-head" }, h("div", null, h("h1", null, "Turn existing papers into interactive examinations"),
-      h("div", { class: "flow" }, ...["Upload", "Understand", "Extract", "Structure", "Review", "Generate exam"].flatMap((s, i) => (i ? ["→", h("b", null, s)] : [h("b", null, s)]))))),
+      h("div", { class: "flow" }, ...["Upload", "Understand", "Extract", "Structure", "Review", "Generate exam"].flatMap((s, i) => (i ? ["→", h("b", null, s)] : [h("b", null, s)])))),
+      h("span", { class: "spacer" }), h("a", { class: "btn sm", href: "#/student" }, "Publish papers & see attempts")),
     h("div", { class: "hero" },
       h("div", { class: "panel" }, dz, input, list, h("div", { class: "row upload-go", style: { marginTop: "14px" } }, h("span", { class: "spacer" }), go)),
       h("div", { class: "grid" },
@@ -1119,6 +1246,8 @@ async function viewPaper(paperId) {
   const passages = Object.fromEntries(paper.passages.map((p) => [p.id, p]));
   const sections = Object.fromEntries(paper.sections.map((s) => [s.id, s]));
   let timerInt = null;
+  // the administrator/teacher previews from the configuration step; a student returns to their examinations
+  const preview = isAdmin() && !!paper.exam_id;
 
   if (S.result) return showResult(S.result);
   if (!S.started) return startScreen();
@@ -1131,12 +1260,29 @@ async function viewPaper(paperId) {
     document.body.append(sh);
     return sh;
   }
-  function exitPreview() { clearInterval(timerInt); document.querySelector(".exam-shell")?.remove(); location.hash = `#/exam/${paper.exam_id}/config`; }
+  // a generated paper is a preview until the teacher publishes it; only published papers reach students
+  function publishButton() {
+    const b = h("button", { class: "btn sm exam-publish" + (paper.published ? "" : " primary"),
+      title: paper.published ? "Students can see and take this examination" : "Students cannot see this examination until it is published",
+      onclick: async () => {
+        b.disabled = true;
+        try {
+          await api(`/api/papers/${paperId}/${paper.published ? "unpublish" : "publish"}`, { method: "POST" });
+          paper.published = !paper.published;
+          toast(paper.published ? "Published: students can now take this examination." : "Withdrawn: students can no longer open this examination.");
+          document.querySelectorAll(".exam-shell .exam-publish").forEach((x) => x.replaceWith(publishButton()));
+        } catch (e) { toast(e.message, true); b.disabled = false; }
+      } }, paper.published ? "Published · withdraw" : "Publish to students");
+    return b;
+  }
+  function exitPreview() { clearInterval(timerInt); document.querySelector(".exam-shell")?.remove(); location.hash = preview ? `#/exam/${paper.exam_id}/config` : "#/student"; }
   function topBar(extra) {
     return h("div", { class: "exam-top" }, h("div", { class: "exam-title" }, h("div", { class: "t" }, paper.title),
-      h("div", { class: "small muted exam-meta" }, h("span", { class: "exam-mob" }, "Preview · "), [paper.subject, `${qs.length} questions`, `${paper.total_marks} marks`].filter(Boolean).join(" · "))),
-      h("span", { class: "spacer" }), extra, h("span", { class: "badge b-info exam-badge", title: "This is a preview; the controlled examination environment is not part of this demo." }, "Preview mode"),
-      h("button", { class: "btn sm exam-exit", onclick: exitPreview }, h("span", { class: "exam-desk" }, "Exit preview"), h("span", { class: "exam-mob" }, "Exit")));
+      h("div", { class: "small muted exam-meta" }, preview ? h("span", { class: "exam-mob" }, "Preview · ") : null, [paper.subject, `${qs.length} questions`, `${paper.total_marks} marks`].filter(Boolean).join(" · "))),
+      h("span", { class: "spacer" }), extra, preview ? publishButton() : null,
+      preview ? h("span", { class: "badge b-info exam-badge", title: "This is a preview; the controlled examination environment is not part of this demo." }, "Preview mode")
+        : h("span", { class: "badge b-info exam-badge", title: auth.user.email }, auth.user.display_name),
+      h("button", { class: "btn sm exam-exit", onclick: exitPreview }, h("span", { class: "exam-desk" }, preview ? "Exit preview" : "Exit"), h("span", { class: "exam-mob" }, "Exit")));
   }
   function langSwitch(onchange, cls = "") {
     if (paper.languages.length < 2 || !paper.allow_language_switch) return null;
@@ -1377,9 +1523,11 @@ async function viewPaper(paperId) {
         h("div", { class: "result-head" }, statBox(`${res.score} / ${res.auto_max}`, "auto-marked score"), statBox(res.pending_max, "marks awaiting teacher evaluation"),
           statBox(res.counts.correct, "correct"), statBox(res.counts.incorrect + (res.counts.partial || 0), "incorrect / partial")),
         h("p", { class: "small muted" }, "Objective questions with an answer key from the source (or confirmed by the teacher) are marked automatically. Questions without a trusted key and written answers are stored for teacher evaluation — no answer is guessed."),
-        h("div", { class: "row result-actions" }, h("button", { class: "btn", onclick: () => { sessionStorage.removeItem(key); viewPaper(paperId); } }, "Retake preview"),
+        preview ? h("div", { class: "row result-actions" }, h("button", { class: "btn", onclick: () => { sessionStorage.removeItem(key); viewPaper(paperId); } }, "Retake preview"),
           h("a", { class: "btn", href: `#/exam/${paper.exam_id}/edit`, onclick: () => document.querySelector(".exam-shell")?.remove() }, "Back to editor"),
-          h("a", { class: "btn primary", href: `#/exam/${paper.exam_id}/summary`, onclick: () => document.querySelector(".exam-shell")?.remove() }, "Processing summary"))),
+          h("a", { class: "btn primary", href: `#/exam/${paper.exam_id}/summary`, onclick: () => document.querySelector(".exam-shell")?.remove() }, "Processing summary"))
+          : h("div", { class: "row result-actions" }, h("button", { class: "btn", onclick: () => { sessionStorage.removeItem(key); viewPaper(paperId); } }, "Take again"),
+            h("a", { class: "btn primary", href: "#/student", onclick: () => { sessionStorage.removeItem(key); document.querySelector(".exam-shell")?.remove(); } }, "My examinations"))),
       res.details ? h("div", { class: "panel" }, h("h3", null, "Question-by-question review"),
         h("div", { class: "res-row res-head small muted" }, h("b", null, "#"), h("b", null, "Question · your answer · correct answer · source"), h("b", null, "Status"), h("b", null, "Marks")),
         res.details.map((d) => {
@@ -1443,4 +1591,4 @@ async function viewSummary(id) {
         h("p", { class: "small muted" }, "Content the engine could not place is listed here rather than dropped silently, so it can be added manually in the editor."))));
 }
 
-route();
+loadSession().then(route);

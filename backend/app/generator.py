@@ -14,7 +14,7 @@ import unicodedata
 
 from .richtext import to_plain
 from .schema import OBJECTIVE_TYPES, Exam, new_id, now_iso
-from .storage import ATTEMPTS, GENERATED, load_json, save_json
+from .storage import load_paper, save_attempt, save_paper
 
 TRUSTED = ("extracted", "teacher_confirmed")
 
@@ -30,7 +30,7 @@ class ReviewRequiredError(ValueError):
             "explicitly choose “Publish as extracted”. You can also leave their section out of the examination.")
 
 
-def generate(exam: Exam) -> dict:
+def generate(exam: Exam, created_by: str | None = None) -> dict:
     from .validation import blocking_questions  # local import: validation imports the importers package
 
     s = exam.settings
@@ -105,7 +105,7 @@ def generate(exam: Exam) -> dict:
         "excluded_invalid": len(excluded),
         "show_results": s.show_results_to_student,
     }
-    save_json(GENERATED, paper_id, {"paper": paper, "key": key})
+    save_paper(paper, key, created_by=created_by)
     return paper
 
 
@@ -149,8 +149,12 @@ def _close(a: float, b: float) -> bool:
     return abs(a - b) <= max(1e-9, 0.01 * abs(b))
 
 
-def grade(paper_id: str, responses: dict, started_at: str | None = None, time_taken_s: int | None = None) -> dict:
-    stored = load_json(GENERATED, paper_id)
+def grade(paper_id: str, responses: dict, started_at: str | None = None, time_taken_s: int | None = None,
+          student_id: str | None = None) -> dict:
+    """Score a submission and record it as an attempt owned by ``student_id`` (the signed-in user)."""
+    if not isinstance(responses, dict):
+        raise ValueError("responses must be an object keyed by question id")
+    stored = load_paper(paper_id)
     if stored is None:
         raise KeyError(paper_id)
     paper, key = stored["paper"], stored["key"]
@@ -239,7 +243,7 @@ def grade(paper_id: str, responses: dict, started_at: str | None = None, time_ta
         "score": round(score, 2), "auto_max": auto_max, "pending_max": pending_max, "total_marks": paper["total_marks"],
         "counts": counts, "details": details, "responses": responses,
     }
-    save_json(ATTEMPTS, attempt_id, result)
+    save_attempt(result, student_id=student_id)
     if not paper.get("show_results", True):
         return {k: v for k, v in result.items() if k not in ("details",)}
     return result
