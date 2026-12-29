@@ -25,6 +25,19 @@ services:
         value: "60"
       - key: EXAMFORGE_MAX_PROCESS_SECONDS
         value: "300"
+      # Render serves the site over HTTPS only: the session cookie is always marked Secure
+      - key: EXAMFORGE_COOKIE_SECURE
+        value: "true"
+      # NOT CONFIGURED YET. Without a database URL the app uses SQLite on the service's own disk, which the free
+      # plan wipes at every restart/deploy (accounts, exams and results are then lost). To keep them, create a
+      # Render PostgreSQL database and uncomment (see docs/PHASE1_CORE_PLATFORM_FOUNDATION.md):
+      # - key: DATABASE_URL
+      #   fromDatabase:
+      #     name: examforge-db
+      #     property: connectionString
+      # Uploaded papers and extracted images: NOT CONFIGURED YET (local disk). For persistent object storage set
+      # EXAMFORGE_STORAGE_BACKEND=s3, EXAMFORGE_S3_BUCKET (+ endpoint/region) and AWS_ACCESS_KEY_ID /
+      # AWS_SECRET_ACCESS_KEY as secret values in the dashboard (never in this file), and add boto3 to requirements.
     # disk:
     #   name: exam-data
     #   mountPath: /data

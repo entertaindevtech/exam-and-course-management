@@ -35,7 +35,8 @@ from .importers.html_importer import import_html
 from .importers.md_importer import import_markdown
 from .importers.pdf_importer import import_pdf
 from .schema import Exam, ExtractionStage, ImportReport, ImportResult, new_id, now_iso
-from .storage import ASSETS, ROOT, UPLOADS, save_exam
+from . import storage
+from .storage import save_exam
 from .validation import exam_stats, validate_exam
 
 log = logging.getLogger("examforge")
@@ -43,7 +44,6 @@ log = logging.getLogger("examforge")
 MAX_BYTES = int(os.environ.get("EXAMFORGE_MAX_UPLOAD_MB") or "25") * 1_000_000
 MAX_QUEUED = int(os.environ.get("EXAMFORGE_MAX_QUEUED") or "20")
 MAX_SECONDS = int(os.environ.get("EXAMFORGE_MAX_PROCESS_SECONDS") or "300")
-JOBS_DIR = ROOT / "jobs"
 EXTENSIONS = {".html": "html", ".htm": "html", ".pdf": "pdf", ".docx": "docx", ".md": "markdown", ".markdown": "markdown"}
 STAGES = ["Validate file", "Identify format", "Extract text", "Identify questions", "Validate content", "Build exam template"]
 # the phase shown to the user while a stage runs
@@ -89,8 +89,9 @@ def sniff_format(data: bytes, ext: str) -> str:
 
 
 class Job:
-    def __init__(self, filename: str, size: int):
+    def __init__(self, filename: str, size: int, created_by: Optional[str] = None):
         self.id = new_id("job")
+        self.created_by = created_by
         self.filename = filename
         self.size = size
         self.format: Optional[str] = None
@@ -130,12 +131,9 @@ class Job:
     def persist(self) -> None:
         """Keep the job's status readable even if the server restarts."""
         try:
-            JOBS_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = JOBS_DIR / f"{self.id}.json.tmp"
-            tmp.write_text(json.dumps(self.to_dict()), encoding="utf-8")
-            os.replace(tmp, JOBS_DIR / f"{self.id}.json")
-        except OSError:
-            log.warning("could not persist job %s", self.id)
+            storage.save_job(self.id, self.status, json.loads(json.dumps(self.to_dict())), created_by=self.created_by)
+        except Exception:  # the import itself must not fail because a status update could not be written
+            log.warning("could not persist job %s", self.id, exc_info=True)
 
 
 JOBS: dict[str, Job] = {}
@@ -148,10 +146,8 @@ def get_job(job_id: str) -> Optional[dict]:
         return j.to_dict()
     if not re.fullmatch(r"job_[0-9a-f]{10}", job_id or ""):
         return None
-    p = JOBS_DIR / f"{job_id}.json"
-    try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    d = storage.load_job(job_id)
+    if d is None:
         return None
     if d.get("status") in ("queued", "running"):
         # it was in progress when this server process stopped (crash, out of memory, redeploy)
@@ -179,22 +175,42 @@ class QueueFullError(Exception):
     pass
 
 
-def submit(filename: str, data: bytes) -> Job:
+def submit(filename: str, data: bytes, uploaded_by: Optional[str] = None) -> Job:
     with _jobs_lock:
         active = sum(1 for j in JOBS.values() if j.status in ("queued", "running"))
         if active >= MAX_QUEUED:
             raise QueueFullError(f"{active} documents are already waiting to be processed. Try again in a minute.")
-        job = Job(filename, len(data))
+        job = Job(filename, len(data), created_by=uploaded_by)
         JOBS[job.id] = job
     job.persist()
-    if len(data) <= MAX_BYTES:
-        # keep the original upload apart from everything generated from it
-        d = UPLOADS / job.id
-        d.mkdir(parents=True, exist_ok=True)
-        safe_name = re.sub(r"[^\w.\- ]+", "_", Path(filename).name)[:120] or "upload"
-        (d / safe_name).write_bytes(data)
+    if 0 < len(data) <= MAX_BYTES:
+        _keep_original(job, filename, data, uploaded_by)
     _executor.submit(_run, job, data)
     return job
+
+
+def _keep_original(job: Job, filename: str, data: bytes, uploaded_by: Optional[str]) -> None:
+    """Keep the original upload in the file store, apart from everything generated from it (never served back)."""
+    import hashlib
+    import uuid
+
+    from .filestore import get_store
+    from .models import StoredFile
+
+    base = re.sub(r"[^A-Za-z0-9_.\- ]+", "_", Path(filename or "").name).strip(" .")[:120] or "upload"
+    key = f"uploads/{job.id}/{base}"
+    try:
+        get_store().put(key, data, "application/octet-stream")
+        from .db import session_scope
+
+        with session_scope() as s:
+            s.add(StoredFile(id=str(uuid.uuid4()), kind="question_paper_upload", storage_key=key,
+                             original_name=(filename or "upload")[:300], content_type="application/octet-stream",
+                             size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), job_id=job.id,
+                             uploaded_by=uploaded_by, created_at=storage.utcnow()))
+    except Exception:  # processing works from the in-memory copy; a storage failure is logged, not hidden
+        log.error("could not store the original upload of job %s", job.id, exc_info=True)
+        job.log.append("Warning: the original file could not be kept in storage (see the server log).")
 
 
 def _run(job: Job, data: bytes) -> None:
@@ -229,7 +245,7 @@ def _run(job: Job, data: bytes) -> None:
         # 3. parse + 4. extract (inside the importer)
         cur = 2
         exam_id = new_id("exam")
-        assets = AssetStore(ASSETS, exam_id)
+        assets = AssetStore(None, exam_id)  # the configured persistent file store
         job.stage(2, "running", f"running the {fmt.upper()} importer")
         importer = IMPORTERS[fmt]
 
@@ -275,7 +291,7 @@ def _run(job: Job, data: bytes) -> None:
         exam.import_report.finished_at = now_iso()  # type: ignore[union-attr]
         exam.import_report.stages = [s.model_copy() for s in job.stages]  # type: ignore[union-attr]
         exam.import_report.processing = dict(job.metrics)  # type: ignore[union-attr]
-        save_exam(exam)
+        save_exam(exam, created_by=job.created_by)
         job.exam_id = exam.id
         job.stage(5, "done", "editable examination draft saved")
         job.status = "done"

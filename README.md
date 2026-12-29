@@ -24,7 +24,13 @@ python -m venv .venv
 powershell -ExecutionPolicy Bypass -File .\scripts\run.ps1
 ```
 
-Then open **http://127.0.0.1:8765**.
+Then create the one administrator/teacher account (the password is asked for twice and never echoed):
+
+```powershell
+.\.venv\Scripts\python.exe backend\manage.py create-admin --email you@example.com --name "Your Name"
+```
+
+Open **http://127.0.0.1:8765** and sign in. Students create their own accounts from the sign-in screen ("Create an account"). See `docs/PHASE1_CORE_PLATFORM_FOUNDATION.md` for accounts, roles, the database and file storage.
 
 On macOS or Linux, use the same steps with `.venv/bin/python` and run
 `python -m uvicorn app.main:app --app-dir backend --port 8765`.
@@ -50,11 +56,15 @@ This prints the pipeline stages, the strategy used, statistics and the first N q
 
 ### Configuration (environment variables)
 
-No environment variable is required. The app needs no API key, database password or other secret. Every setting below is optional and has a built-in default. The app reads these from the process environment only. It does **not** load a `.env` file. Set them in your shell, your Docker run command or your hosting dashboard.
+No environment variable is required for local use. The app needs no API key. Every setting below is optional and has a built-in default. In production set a PostgreSQL `DATABASE_URL` (and, for files, S3-compatible storage); the account, database and storage variables are listed in `docs/PHASE1_CORE_PLATFORM_FOUNDATION.md`. The app reads these from the process environment only. It does **not** load a `.env` file. Set them in your shell, your Docker run command or your hosting dashboard.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `EXAMFORGE_DATA` | `<repo>/data` (`/data` in Docker) | Folder for uploads, extracted assets, exams, generated papers and attempts |
+| `EXAMFORGE_DATA` | `<repo>/data` (`/data` in Docker) | Local data folder: the default SQLite database and the default (local) file storage |
+| `DATABASE_URL` / `EXAMFORGE_DATABASE_URL` | SQLite in `EXAMFORGE_DATA` | Database connection (PostgreSQL recommended in production) |
+| `EXAMFORGE_STORAGE_BACKEND` | `local` | `local` or `s3` (uploads and extracted images) |
+| `EXAMFORGE_SESSION_HOURS` / `EXAMFORGE_SESSION_IDLE_MINUTES` | `12` / `120` | Session lifetime and idle timeout |
+| `EXAMFORGE_COOKIE_SECURE` | `auto` | `true` behind HTTPS (set in `render.yaml`) |
 | `EXAMFORGE_WORKERS` | `2` (`1` in Docker) | Documents processed at the same time |
 | `EXAMFORGE_MAX_UPLOAD_MB` | `25` | Maximum size of one uploaded file |
 | `EXAMFORGE_MAX_QUEUED` | `20` | Maximum jobs waiting in the queue |
@@ -76,7 +86,9 @@ $env:EXAMFORGE_DATA = 'D:\exam-data'
 
 ### Data storage
 
-The app has **no database**, so there is nothing to set up or migrate. Everything is stored as files under `EXAMFORGE_DATA`. Uploads, extracted assets, editable drafts, generated papers and attempts each go in their own sub-folder, which is created automatically on first run. The upload job queue is held in memory, so run a single server process. To back up or move the data, copy the data folder while the server is stopped.
+Accounts, login sessions, examination drafts, generated papers (with their answer keys), attempts, import jobs and the register of uploaded files are kept in a **database** (SQLAlchemy; schema managed by Alembic migrations in `backend/migrations`, applied automatically at start-up). Without `DATABASE_URL` this is a SQLite file, `EXAMFORGE_DATA/examforge.db`. Uploaded originals and extracted images go through a **file-storage layer** (`backend/app/filestore.py`): the local data folder by default, or an S3-compatible bucket.
+
+Data from the earlier file-only version (`EXAMFORGE_DATA/exams`, `generated`, `attempts`) is **not deleted or ignored**: the server warns at start-up while it is present, and `python backend/manage.py import-legacy` copies it into the database (idempotent; the files are left as they are). The upload job queue is held in memory, so run a single server process.
 
 ### Deploy on Render
 
@@ -88,7 +100,7 @@ No deployment is configured for this repository yet. These are the steps to set 
 2. Render builds the Docker image and starts one web service. Health check: `/api/health`.
 
 Plans:
-- **Free** (the blueprint default): 512 MB RAM. The service sleeps after 15 idle minutes, and the first request after that takes about a minute. Free services cannot have a disk, so imported exams, generated papers and attempts are **lost on every restart, sleep or deploy**.
+- **Free** (the blueprint default): 512 MB RAM. The service sleeps after 15 idle minutes, and the first request after that takes about a minute. Free services cannot have a disk: unless `DATABASE_URL` points at a PostgreSQL database and file storage at an S3-compatible bucket, accounts, imported exams, generated papers and attempts are **lost on every restart, sleep or deploy**. Neither is configured in this repository yet (see `render.yaml`).
 - **Starter** ($7/month): always on. To keep data, set `plan: starter` and uncomment the `disk` block in `render.yaml`. A 1 GB disk mounted at `/data` adds about $0.25/month.
 
 Memory settings (already set in `render.yaml` and the Dockerfile):
@@ -150,6 +162,7 @@ data/                runtime storage (created automatically, not committed)
 
 | Document | Contents |
 |---|---|
+| `docs/PHASE1_CORE_PLATFORM_FOUNDATION.md` | Accounts and roles, sessions, access control, database, file storage, migration from JSON files, configuration |
 | `docs/ISSUE_REGISTER.md` | Known ingestion issues, their status and their tests |
 | `docs/BEHAVIOUR_MONITORING_IMPLEMENTATION_PLAN.md` | Proposed plan for the monitoring module. **Not implemented yet; awaiting approval.** |
 | `docs/FINAL_REAL_DOCUMENT_VALIDATION.md` | End-to-end results on three real examination papers |
@@ -158,7 +171,8 @@ data/                runtime storage (created automatically, not committed)
 ## Handover status
 
 - Implemented: document ingestion (HTML, PDF, Word, Markdown), the review and editing workflow, examination generation, the student exam screen and server-side grading.
-- Not implemented: authentication and user accounts, the behaviour-monitoring and lockdown module, subscriptions, payments and study-material sales. These are described in the planning documents and sales material, but they are not in this code.
+- Phase 1 (core platform foundation): accounts for the one administrator/teacher and for students, server-side sessions, role-based access control on every API, a migrated database, and a file-storage layer.
+- Not implemented: the behaviour-monitoring and lockdown module, course and question-bank management, subscriptions, payments and study-material sales. These are described in the planning documents and sales material, but they are not in this code.
 - Deployment: the Dockerfile and `render.yaml` are included, but no hosting is connected to this repository.
 
 **One model, one renderer.** Every importer produces the same `ImportResult` → `Exam` (see `schema.py`). The editor, the validator, the generator and the student exam only ever see that model. There is one rendering system for all formats.
@@ -191,7 +205,8 @@ Only `extracted` and `teacher_confirmed` keys are used for automatic marking. Ev
 - All document text shown in the browser is sanitized twice: server-side (bleach whitelist: formatting, tables, MathML) and client-side (a DOMParser whitelist; nothing from a document reaches `innerHTML`).
 - Extracted images are decoded and re-encoded as PNG with Pillow, and served only by strict ID patterns. A strict Content-Security-Policy is applied (no inline scripts, `img-src 'self'`).
 - File type is checked by content, not just extension. There are size limits (25 MB/file, 10 files per upload).
-- Originals (`data/uploads`), extracted assets, editable drafts, generated papers and attempts are stored separately. Answer keys are stored apart from the student paper and never sent to the exam page; grading happens on the server.
+- Every API except `/api/health` and sign-in/registration requires a session; the examination workflow is limited to the administrator/teacher and students only see published papers and their own attempts (details in `docs/PHASE1_CORE_PLATFORM_FOUNDATION.md`).
+- Originals (`uploads/…` in the file store), extracted assets, editable drafts, generated papers and attempts are stored separately. Answer keys are stored apart from the student paper and never sent to the exam page; grading happens on the server.
 
 ---
 
